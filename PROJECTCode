@@ -1,0 +1,341 @@
+import java.util.*;
+import java.util.concurrent.Semaphore;
+import java.util.concurrent.locks.ReentrantLock;
+public class Main {
+static class Config {
+int producerCount;
+int consumerCount;
+int bufferSize;
+int itemsPerProducer;
+int producerDelayMs;
+int consumerDelayMs;
+public Config(int producerCount, int consumerCount, int bufferSize,
+int itemsPerProducer, int producerDelayMs, int consumerDelayMs) {
+this.producerCount = producerCount;
+this.consumerCount = consumerCount;
+this.bufferSize = bufferSize;
+this.itemsPerProducer = itemsPerProducer;
+this.producerDelayMs = producerDelayMs;
+this.consumerDelayMs = consumerDelayMs;
+}
+int totalItems() {
+return producerCount * itemsPerProducer;
+}
+}
+static class Metrics {
+long startTime;
+long endTime;
+int producedCount = 0;
+int consumedCount = 0;
+long totalProducerWaitNs = 0;
+long totalConsumerWaitNs = 0;
+long busyProducerSpins = 0;
+long busyConsumerSpins = 0;
+long cumulativeBufferOccupancy = 0;
+long occupancySamples = 0;
+synchronized void recordProduced() {
+producedCount++;
+}
+synchronized void recordConsumed() {
+consumedCount++;
+}
+synchronized void addProducerWait(long ns) {
+totalProducerWaitNs += ns;
+}
+synchronized void addConsumerWait(long ns) {
+totalConsumerWaitNs += ns;
+}
+synchronized void addProducerSpin() {
+busyProducerSpins++;
+}
+synchronized void addConsumerSpin() {
+busyConsumerSpins++;
+}
+synchronized void sampleOccupancy(int occupancy) {
+cumulativeBufferOccupancy += occupancy;
+occupancySamples++;
+}
+void start() {
+startTime = System.nanoTime();
+}
+void stop() {
+endTime = System.nanoTime();
+}
+double totalSeconds() {
+return (endTime - startTime) / 1_000_000_000.0;
+}
+double throughput() {
+double sec = totalSeconds();
+return sec == 0 ? 0 : consumedCount / sec;
+}
+double avgProducerWaitMs() {
+return producedCount == 0 ? 0 : (totalProducerWaitNs / 1_000_000.0) / producedCount;
+}
+double avgConsumerWaitMs() {
+return consumedCount == 0 ? 0 : (totalConsumerWaitNs / 1_000_000.0) / consumedCount;
+}
+double resourceUtilizationPercent(int bufferSize) {
+if (occupancySamples == 0) return 0;
+double avgOccupancy = (double) cumulativeBufferOccupancy / occupancySamples;
+return (avgOccupancy / bufferSize) * 100.0;
+}
+void print(String title, int bufferSize) {
+System.out.println("\n======================================");
+System.out.println(title);
+System.out.println("======================================");
+System.out.println("Produced Items : " + producedCount);
+System.out.println("Consumed Items : " + consumedCount);
+System.out.printf("Execution Time (sec) : %.4f%n", totalSeconds());
+System.out.printf("Throughput (items/sec): %.4f%n", throughput());
+System.out.printf("Avg Producer Wait (ms): %.4f%n", avgProducerWaitMs());
+System.out.printf("Avg Consumer Wait (ms): %.4f%n", avgConsumerWaitMs());
+System.out.printf("Resource Utilization : %.2f%%%n", resourceUtilizationPercent(bufferSize));
+System.out.println("Producer Busy Spins : " + busyProducerSpins);
+System.out.println("Consumer Busy Spins : " + busyConsumerSpins);
+}
+}
+interface Buffer {
+void put(int item, Metrics metrics) throws InterruptedException;
+int take(Metrics metrics) throws InterruptedException;
+int size();
+}
+static class BusyWaitingBuffer implements Buffer {
+private final Queue<Integer> queue = new LinkedList<>();
+private final int capacity;
+public BusyWaitingBuffer(int capacity) {
+this.capacity = capacity;
+}
+@Override
+public void put(int item, Metrics metrics) {
+long waitStart = System.nanoTime();
+while (true) {
+synchronized (this) {
+if (queue.size() < capacity) {
+queue.offer(item);
+metrics.addProducerWait(System.nanoTime() - waitStart);
+metrics.sampleOccupancy(queue.size());
+return;
+}
+}
+metrics.addProducerSpin();
+Thread.yield();
+}
+}
+@Override
+public int take(Metrics metrics) {
+long waitStart = System.nanoTime();
+while (true) {
+synchronized (this) {
+if (!queue.isEmpty()) {
+int item = queue.poll();
+metrics.addConsumerWait(System.nanoTime() - waitStart);
+metrics.sampleOccupancy(queue.size());
+return item;
+}
+}
+metrics.addConsumerSpin();
+Thread.yield();
+}
+}
+@Override
+public synchronized int size() {
+return queue.size();
+}
+}
+static class SemaphoreBuffer implements Buffer {
+private final Queue<Integer> queue = new LinkedList<>();
+private final Semaphore empty;
+private final Semaphore full;
+private final ReentrantLock mutex = new ReentrantLock();
+public SemaphoreBuffer(int capacity) {
+this.empty = new Semaphore(capacity);
+this.full = new Semaphore(0);
+}
+@Override
+public void put(int item, Metrics metrics) throws InterruptedException {
+long waitStart = System.nanoTime();
+empty.acquire();
+mutex.lock();
+try {
+queue.offer(item);
+metrics.addProducerWait(System.nanoTime() - waitStart);
+metrics.sampleOccupancy(queue.size());
+} finally {
+mutex.unlock();
+}
+full.release();
+}
+@Override
+public int take(Metrics metrics) throws InterruptedException {
+long waitStart = System.nanoTime();
+full.acquire();
+int item;
+mutex.lock();
+try {
+item = queue.poll();
+metrics.addConsumerWait(System.nanoTime() - waitStart);
+metrics.sampleOccupancy(queue.size());
+} finally {
+mutex.unlock();
+}
+empty.release();
+return item;
+}
+@Override
+public int size() {
+mutex.lock();
+try {
+return queue.size();
+} finally {
+mutex.unlock();
+}
+}
+}
+static class MonitorBuffer implements Buffer {
+private final Queue<Integer> queue = new LinkedList<>();
+private final int capacity;
+public MonitorBuffer(int capacity) {
+this.capacity = capacity;
+}
+@Override
+public synchronized void put(int item, Metrics metrics) throws InterruptedException {
+long waitStart = System.nanoTime();
+while (queue.size() == capacity) {
+wait();
+}
+queue.offer(item);
+metrics.addProducerWait(System.nanoTime() - waitStart);
+metrics.sampleOccupancy(queue.size());
+notifyAll();
+}
+@Override
+public synchronized int take(Metrics metrics) throws InterruptedException {
+long waitStart = System.nanoTime();
+while (queue.isEmpty()) {
+wait();
+}
+int item = queue.poll();
+metrics.addConsumerWait(System.nanoTime() - waitStart);
+metrics.sampleOccupancy(queue.size());
+notifyAll();
+return item;
+}
+@Override
+public synchronized int size() {
+return queue.size();
+}
+}
+static class Producer extends Thread {
+private final int id;
+private final Buffer buffer;
+private final int itemsToProduce;
+private final int delayMs;
+private final Metrics metrics;
+public Producer(int id, Buffer buffer, int itemsToProduce, int delayMs, Metrics metrics) {
+this.id = id;
+this.buffer = buffer;
+this.itemsToProduce = itemsToProduce;
+this.delayMs = delayMs;
+this.metrics = metrics;
+}
+@Override
+public void run() {
+for (int i = 1; i <= itemsToProduce; i++) {
+int item = id * 1000 + i;
+try {
+Thread.sleep(delayMs);
+buffer.put(item, metrics);
+metrics.recordProduced();
+System.out.println("Producer-" + id + " produced: " + item + " | Buffer Size: " + buffer.size());
+} catch (InterruptedException e) {
+Thread.currentThread().interrupt();
+break;
+}
+}
+}
+}
+static class Consumer extends Thread {
+private final int id;
+private final Buffer buffer;
+private final int itemsToConsume;
+private final int delayMs;
+private final Metrics metrics;
+public Consumer(int id, Buffer buffer, int itemsToConsume, int delayMs, Metrics metrics) {
+this.id = id;
+this.buffer = buffer;
+this.itemsToConsume = itemsToConsume;
+this.delayMs = delayMs;
+this.metrics = metrics;
+}
+@Override
+public void run() {
+for (int i = 1; i <= itemsToConsume; i++) {
+try {
+Thread.sleep(delayMs);
+int item = buffer.take(metrics);
+metrics.recordConsumed();
+System.out.println("Consumer-" + id + " consumed: " + item + " | Buffer Size: " + buffer.size());
+} catch (InterruptedException e) {
+Thread.currentThread().interrupt();
+break;
+}
+}
+}
+}
+static class SimulationRunner {
+public static void runSimulation(String title, Buffer buffer, Config config) throws InterruptedException {
+Metrics metrics = new Metrics();
+Producer[] producers = new Producer[config.producerCount];
+Consumer[] consumers = new Consumer[config.consumerCount];
+int totalItems = config.totalItems();
+int baseConsume = totalItems / config.consumerCount;
+int extra = totalItems % config.consumerCount;
+for (int i = 0; i < config.producerCount; i++) {
+producers[i] = new Producer(i + 1, buffer, config.itemsPerProducer, config.producerDelayMs, metrics);
+}
+for (int i = 0; i < config.consumerCount; i++) {
+int itemsToConsume = baseConsume + (i < extra ? 1 : 0);
+consumers[i] = new Consumer(i + 1, buffer, itemsToConsume, config.consumerDelayMs, metrics);
+}
+metrics.start();
+for (Producer p : producers) p.start();
+for (Consumer c : consumers) c.start();
+for (Producer p : producers) p.join();
+for (Consumer c : consumers) c.join();
+metrics.stop();
+metrics.print(title, config.bufferSize);
+}
+}
+public static void main(String[] args) throws InterruptedException {
+Scanner sc = new Scanner(System.in);
+System.out.println("===== Bounded Buffer (Producer-Consumer) System =====");
+System.out.print("Enter number of producers: ");
+int producers = sc.nextInt();
+System.out.print("Enter number of consumers: ");
+int consumers = sc.nextInt();
+System.out.print("Enter buffer size: ");
+int bufferSize = sc.nextInt();
+System.out.print("Enter items produced by each producer: ");
+int itemsPerProducer = sc.nextInt();
+System.out.print("Enter producer delay (ms): ");
+int producerDelay = sc.nextInt();
+System.out.print("Enter consumer delay (ms): ");
+int consumerDelay = sc.nextInt();
+Config config = new Config(
+producers,
+consumers,
+bufferSize,
+itemsPerProducer,
+producerDelay,
+consumerDelay
+);
+System.out.println("\nStarting Busy Waiting version...");
+SimulationRunner.runSimulation("BUSY WAITING VERSION", new BusyWaitingBuffer(bufferSize), config);
+System.out.println("\nStarting Semaphore + Mutex version...");
+SimulationRunner.runSimulation("SEMAPHORE + MUTEX VERSION", new SemaphoreBuffer(bufferSize), config);
+System.out.println("\nStarting Monitor version...");
+SimulationRunner.runSimulation("MONITOR VERSION", new MonitorBuffer(bufferSize), config);
+System.out.println("\n===== COMPARISON COMPLETE =====");
+sc.close();
+}
+}
